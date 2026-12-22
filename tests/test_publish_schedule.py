@@ -5,7 +5,7 @@ import unittest
 from datetime import datetime
 from pathlib import Path
 
-from ugreen_telemetry.main import groups_with_changed_readings, keep_last_reading, reading_group
+from ugreen_telemetry.main import groups_with_changed_readings, keep_last_reading, reading_group, snapshot_part
 from ugreen_telemetry.mqtt import TelemetryPublisher
 from ugreen_telemetry.sensors import HDD_LAST_READING, Reading, read_smart_snapshot
 
@@ -68,6 +68,23 @@ class PublishScheduleTests(unittest.TestCase):
         asleep = {"hdd_a_temperature": both["hdd_a_temperature"]}
         self.assertEqual(groups_with_changed_readings({"hdd": both}, {"hdd": asleep}), {"hdd"})
         self.assertEqual(groups_with_changed_readings({"hdd": asleep}, {"hdd": both}), {"hdd"})
+
+
+    def test_nvme_values_from_hwmon_do_not_trigger_an_early_publication(self):
+        # NVMe temperatures from hwmon change on the publisher's own interval; only the
+        # snapshot's part of the group should decide whether a new sample arrived.
+        ssd = hdd("ssd_0123456789_temperature", 38.0)
+        snapshot = {"ssd_0123456789_temperature": ssd}
+        published = {"nvme": snapshot_part({"nvme_a_temperature": hdd("nvme_a_temperature", 41.0),
+                                            "ssd_0123456789_temperature": ssd}, snapshot)}
+        current = {"nvme": snapshot_part({"nvme_a_temperature": hdd("nvme_a_temperature", 43.0),
+                                          "ssd_0123456789_temperature": ssd}, snapshot)}
+        self.assertEqual(groups_with_changed_readings(published, current), set())
+
+        newer = {"ssd_0123456789_temperature": hdd("ssd_0123456789_temperature", 39.0)}
+        current = {"nvme": snapshot_part({"nvme_a_temperature": hdd("nvme_a_temperature", 43.0),
+                                          **newer}, newer)}
+        self.assertEqual(groups_with_changed_readings(published, current), {"nvme"})
 
 
 class LastReadingTests(unittest.TestCase):

@@ -100,6 +100,15 @@ def groups_with_changed_readings(published_by_group: dict[str, dict[str, Reading
             if readings != published_by_group.get(group, {})}
 
 
+def snapshot_part(readings: dict[str, Reading], snapshot: dict[str, Reading]) -> dict[str, Reading]:
+    """Keep only the readings that come from the reader's snapshot.
+
+    The NVMe group also holds temperatures read from hwmon on the publisher's own
+    interval. Comparing those would publish the group at every snapshot refresh.
+    """
+    return {key: reading for key, reading in readings.items() if key in snapshot}
+
+
 def keep_last_reading(readings: dict[str, Reading], last: Reading | None) -> tuple[dict[str, Reading], Reading | None]:
     """Keep the time of the last HDD reading while every disk sleeps or the snapshot is empty."""
     if HDD_LAST_READING in readings:
@@ -133,9 +142,11 @@ def run() -> None:
     connected = threading.Event()
     stop = threading.Event()
     connection_generation = 0
+    connect_failing = False
 
     def on_connect(_client, _userdata, _flags, reason_code, _properties):
-        nonlocal connection_generation
+        nonlocal connection_generation, connect_failing
+        connect_failing = False
         if reason_code == 0:
             connection_generation += 1
             connected.set()
@@ -143,6 +154,15 @@ def run() -> None:
         else:
             connected.clear()
             LOG.warning("MQTT connection refused: %s", reason_code)
+
+    def on_connect_fail(_client, _userdata):
+        # A wrong address, a closed port, DNS or TLS failure never reaches on_connect.
+        nonlocal connect_failing
+        connected.clear()
+        if not connect_failing:
+            connect_failing = True
+            LOG.warning("Cannot reach MQTT broker %s:%s; check the address, port and TLS settings",
+                        cfg.mqtt_host, cfg.mqtt_port)
 
     def on_disconnect(_client, _userdata, _flags, _reason_code, _properties):
         connected.clear()
@@ -156,6 +176,7 @@ def run() -> None:
 
     client.on_connect = on_connect
     client.on_disconnect = on_disconnect
+    client.on_connect_fail = on_connect_fail
     signal.signal(signal.SIGTERM, request_stop)
     signal.signal(signal.SIGINT, request_stop)
     client.connect_async(cfg.mqtt_host, cfg.mqtt_port, keepalive=60)
@@ -177,10 +198,13 @@ def run() -> None:
     published_generation = -1
     published_by_group: dict[str, dict[str, Reading]] = {}
 
+    def from_snapshot(readings: dict[str, Reading]) -> dict[str, Reading]:
+        return snapshot_part(readings, hdd_cache)
+
     def publish_group(group: str, now: float) -> None:
         readings = readings_for(group, now)
         publisher.publish_batch(group, readings)
-        published_by_group[group] = readings
+        published_by_group[group] = from_snapshot(readings)
         next_publish[group] = now + intervals[group]
 
     def readings_for(group: str, now: float) -> dict[str, Reading]:
@@ -244,7 +268,7 @@ def run() -> None:
                     else:
                         if snapshot_refreshed:
                             for group in groups_with_changed_readings(published_by_group, {
-                                group: readings_for(group, now) for group in SNAPSHOT_GROUPS
+                                group: from_snapshot(readings_for(group, now)) for group in SNAPSHOT_GROUPS
                                 if group in intervals and (groups is None or group in groups)
                             }):
                                 next_publish[group] = now
