@@ -12,6 +12,7 @@ import tempfile
 import time
 from pathlib import Path
 
+from .disks import current_disk_id
 from .file_gate import FileChangeGate
 
 
@@ -27,7 +28,7 @@ def _stop(_signum: int, _frame: object) -> None:
 
 
 def valid_targets(data: object, sys_root: Path = Path("/host/sys")) -> dict[str, object]:
-    if not isinstance(data, dict) or not {"devices", "volumes"} <= set(data) or set(data) - {"devices", "volumes", "interval_seconds", "volume_interval_seconds"}:
+    if not isinstance(data, dict) or not {"devices", "volumes"} <= set(data) or set(data) - {"devices", "volumes", "device_ids", "missing_ids", "interval_seconds", "volume_interval_seconds"}:
         raise ValueError("Invalid target configuration")
     interval = data.get("interval_seconds", 900)
     if type(interval) is not int or not 300 <= interval <= 59940:
@@ -38,11 +39,39 @@ def valid_targets(data: object, sys_root: Path = Path("/host/sys")) -> dict[str,
     devices, volumes = data["devices"], data["volumes"]
     if not isinstance(devices, list) or len(devices) > 24 or any(not isinstance(disk, str) for disk in devices) or len(set(devices)) != len(devices):
         raise ValueError("Invalid disk selection")
+    device_ids = data.get("device_ids", {})
+    if not isinstance(device_ids, dict) or any(
+        not isinstance(key, str) or not isinstance(value, str) for key, value in device_ids.items()
+    ):
+        raise ValueError("Invalid disk IDs")
     for disk in devices:
         if not isinstance(disk, str) or not DISK.fullmatch(disk):
             raise ValueError("Invalid disk path")
-        if not (sys_root / "block" / Path(disk).name / "queue" / "rotational").exists():
-            raise ValueError("Selected disk is absent")
+    # Linux may rename disks after a hot swap or a USB replug. Find each selected disk
+    # by its ID under its current name, and never send SMART commands to a disk nobody
+    # selected. Targets without IDs, from older setup containers, use the names.
+    missing_ids = data.get("missing_ids", [])
+    if not isinstance(missing_ids, list) or len(missing_ids) > 24 or any(not isinstance(item, str) for item in missing_ids):
+        raise ValueError("Invalid disk IDs")
+    current: dict[str, str] = {}
+    if device_ids or missing_ids:
+        for entry in sorted((sys_root / "block").glob("sd*")):
+            identifier = current_disk_id(entry.name, sys_root) if DISK.fullmatch("/dev/" + entry.name) else None
+            if identifier is not None:
+                current.setdefault(identifier, "/dev/" + entry.name)
+    present = []
+    for disk in devices:
+        name = current.get(device_ids[disk]) if disk in device_ids else disk
+        # A pulled, failed or unplugged disk must not stop the other readings. The
+        # publisher already reports incomplete HDD coverage.
+        if name is None or name in present or not (sys_root / "block" / Path(name).name / "queue" / "rotational").exists():
+            continue
+        present.append(name)
+    # Selected disks that were absent when the setup container wrote the targets.
+    for identifier in missing_ids:
+        name = current.get(identifier)
+        if name is not None and name not in present:
+            present.append(name)
     if not isinstance(volumes, dict) or len(volumes) > 8:
         raise ValueError("Invalid volume selection")
     for label, path in volumes.items():
@@ -50,7 +79,7 @@ def valid_targets(data: object, sys_root: Path = Path("/host/sys")) -> dict[str,
             raise ValueError("Invalid volume label")
         if not isinstance(path, str) or not VOLUME.fullmatch(path):
             raise ValueError("Volume path must be a mounted host volume")
-    return data
+    return {**data, "devices": present}
 
 
 def write_empty_snapshot(path: Path) -> None:

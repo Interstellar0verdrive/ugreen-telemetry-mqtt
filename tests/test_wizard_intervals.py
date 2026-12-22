@@ -15,7 +15,7 @@ class WizardIntervalTests(unittest.TestCase):
         intervals = dict(web.DEFAULT_INTERVALS, hdd=30, nvme=30, diagnostics=30, volume=1)
         config = {"disks": ["/dev/sda"], "volumes": ["/host/volume1"],
                   "sensor_groups": ["hdd", "volume"], "intervals": intervals}
-        with patch.object(web, "disk_inventory", return_value=[{"path": "/dev/sda", "type": "HDD"}]), \
+        with patch.object(web, "disk_inventory", return_value=[{"id": "aaaaaaaaaa", "path": "/dev/sda", "type": "HDD", "transport": "sata"}]), \
              patch.object(web, "volume_inventory", return_value=[{"path": "/host/volume1", "label": "data"}]):
             targets = web.targets_for_config(config)
         self.assertEqual(targets["interval_seconds"], 1800)

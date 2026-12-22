@@ -14,6 +14,9 @@ HDD_LAST_READING = "hdd_last_reading"
 
 DISK_NAME = re.compile(r"(?:sd[a-z]+|nvme\d+n\d+)\Z")
 CONTROLLER_NAME = re.compile(r"nvme\d+\Z")
+# Intel and AMD expose coretemp/k10temp; Arm boards name thermal zones, for example
+# cpu_thermal on Broadcom and soc_thermal or bigcore0_thermal on Rockchip.
+CPU_THERMAL = re.compile(r"(?:cpu\d*|soc|bigcore\d*|littlecore\d*)_thermal\Z")
 
 
 @dataclass(frozen=True)
@@ -126,7 +129,7 @@ class HostCollector:
         package_temps: list[float] = []
         for hwmon in sorted((self.sys_root / "class" / "hwmon").glob("hwmon*")):
             chip = _read(hwmon / "name")
-            if chip not in {"coretemp", "k10temp", "cpu_thermal"}:
+            if chip not in {"coretemp", "k10temp"} and not CPU_THERMAL.fullmatch(chip or ""):
                 continue
             for input_file in sorted(hwmon.glob("temp*_input")):
                 label = _read(input_file.with_name(input_file.name.replace("_input", "_label"))) or ""
@@ -189,6 +192,8 @@ def read_smart_snapshot(path: Path, expected_hdd_count: int, max_age: int,
         return empty
     readings: dict[str, Reading] = {}
     covered = 0
+    read_hdd = False
+    internal_hdd_keys: list[str] = []
     for row in rows:
         if not isinstance(row, dict):
             return empty
@@ -199,9 +204,15 @@ def read_smart_snapshot(path: Path, expected_hdd_count: int, max_age: int,
             return empty
         if type(value) not in {int, float} or not 0 < value < 100 or key in readings:
             return empty
+        external = row.get("external", False)
+        if type(external) is not bool:
+            return empty
         readings[key] = Reading(key, name, float(value), "°C", "temperature")
         if key.startswith("hdd_"):
-            covered += 1
+            read_hdd = True
+            if not external:
+                covered += 1
+                internal_hdd_keys.append(key)
             counters = row.get("smart_counters", {})
             if not isinstance(counters, dict):
                 return empty
@@ -228,7 +239,7 @@ def read_smart_snapshot(path: Path, expected_hdd_count: int, max_age: int,
                 )
     if covered > hdd_count:
         return empty
-    if covered:
+    if read_hdd:
         readings[HDD_LAST_READING] = Reading(
             HDD_LAST_READING, "HDD last reading",
             datetime.fromtimestamp(disk_at, timezone.utc).isoformat(), None, "timestamp", None,
@@ -236,7 +247,7 @@ def read_smart_snapshot(path: Path, expected_hdd_count: int, max_age: int,
     if hdd_count == expected_hdd_count and covered == expected_hdd_count and covered > 0:
         readings["hdd_max_temperature"] = Reading(
             "hdd_max_temperature", "HDD maximum temperature",
-            max(reading.value for key, reading in readings.items() if key.startswith("hdd_") and key.endswith("_temperature")),
+            max(readings[key].value for key in internal_hdd_keys),
             "°C", "temperature",
         )
     seen_volumes: set[str] = set()
@@ -303,11 +314,14 @@ def scan_disk_temperatures(sys_root: Path, include_hdd: bool) -> DiskScan:
     except OSError:
         return DiskScan({}, 0, 0)
     hdds = {name for name, (_, rotational) in disks.items() if rotational == 1}
+    nvme_controllers = len({device for name, (device, _) in disks.items() if name.startswith("nvme")})
     seen_hdds: set[str] = set()
     readings: dict[str, Reading] = {}
     for hwmon in sorted((sys_root / "class" / "hwmon").glob("hwmon*")):
         chip = _read(hwmon / "name")
-        if chip not in {"drivetemp", "nvme"}:
+        # SATA disks are read by the reader when selected; drivetemp would give the same
+        # SSD a second identity, so the slow scan keeps to NVMe.
+        if chip not in ({"drivetemp", "nvme"} if include_hdd else {"nvme"}):
             continue
         disk = _associated_disk(hwmon, disks)
         if disk is None:
@@ -319,8 +333,12 @@ def scan_disk_temperatures(sys_root: Path, include_hdd: bool) -> DiskScan:
         if value is None:
             continue
         kind = "hdd" if rotational else ("nvme" if disk.startswith("nvme") else "ssd")
-        # Identity follows the bus location, without publishing path or serial.
-        stable_id = hashlib.sha256(str(device).encode("utf-8")).hexdigest()[:10]
+        # Identity follows the bus location, without publishing path or serial. Linux
+        # numbers NVMe controllers (nvme0, nvme1) in probe order, so with more than one
+        # controller use the PCI device. A single controller keeps the key that earlier
+        # versions published, so existing Home Assistant entities stay.
+        location = device.parent.parent if device.parent.name == "nvme" and nvme_controllers > 1 else device
+        stable_id = hashlib.sha256(str(location).encode("utf-8")).hexdigest()[:10]
         key = f"{kind}_{stable_id}_temperature"
         if key not in readings or value > readings[key].value:
             readings[key] = Reading(key, f"{kind.upper()} {disk} temperature", value, "°C", "temperature")

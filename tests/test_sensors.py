@@ -2,6 +2,7 @@ import tempfile
 import hashlib
 import json
 import runpy
+import shutil
 import subprocess
 import time
 import unittest
@@ -81,12 +82,13 @@ class SensorTests(unittest.TestCase):
         scan = HostCollector(self.proc, self.sys).collect_hdd(1)
         self.assertEqual(scan.readings["hdd_max_temperature"].value, 45.0)
 
-    def test_nvme_and_ssd_are_automatic(self):
+    def test_nvme_is_automatic_and_sata_ssds_are_left_to_the_reader(self):
+        # A SATA SSD is read by the reader when selected; reading it through drivetemp
+        # too would give the same drive a second identity.
         self.add_disk("sda", 0, "drivetemp", "42000")
         self.add_disk("nvme0n1", 0, "nvme", "35000")
         scan = scan_disk_temperatures(self.sys, include_hdd=False)
-        self.assertEqual(len(scan.readings), 2)
-        self.assertTrue(any(key.startswith("ssd_") for key in scan.readings))
+        self.assertEqual(len(scan.readings), 1)
         self.assertTrue(any(key.startswith("nvme_") for key in scan.readings))
 
     def test_cpu_and_storage_temperatures_use_slow_collection(self):
@@ -172,7 +174,8 @@ class SensorTests(unittest.TestCase):
 """
         volume = Path(self.temp.name) / "volume1"
         volume.mkdir()
-        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, table, "")) as run, patch("os.path.ismount", return_value=True):
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, table, "")) as run, \
+             patch.dict(helper["snapshot"].__globals__, {"mounted_volume": lambda *_: True}):
             data = helper["snapshot"](["/dev/sda"], Path("/usr/sbin/smartctl"), self.sys, False, {"data": volume})
         self.assertEqual(len(data["readings"]), 1)
         self.assertEqual(data["readings"][0]["temperature"], 45)
@@ -198,6 +201,96 @@ class SensorTests(unittest.TestCase):
         self.assertEqual(sat_run.call_args.args[0],
                          ["/usr/sbin/smartctl", "-d", "sat", "-n", "standby,0", "-A", "/dev/sda"])
 
+    def test_volume_must_be_the_root_of_its_own_filesystem(self):
+        helper = runpy.run_path(str(Path(__file__).resolve().parents[1] / "host-smart-snapshot.py"))
+        mountinfo = Path(self.temp.name) / "mountinfo"
+        mounted = Path("/host/volume1")
+        cases = {
+            # The DXP4800 Pro: btrfs volume bound at its root.
+            "1307 1269 0:70 / /host/volume1 ro,relatime master:90 - btrfs /dev/mapper/pool1-volume1 rw": True,
+            # ext4 volume bound at its root.
+            "1307 1269 253:1 / /host/volume1 ro,relatime - ext4 /dev/mapper/vg1-volume1 rw": True,
+            # Pool not mounted: the bind is the empty /volume1 folder on the system disk.
+            "1307 1269 259:3 /volume1 /host/volume1 ro,relatime - ext4 /dev/nvme0n1p3 rw": False,
+            "1307 1269 0:30 / /host/volume1 ro,relatime - overlay overlay rw": False,
+        }
+        for line, expected in cases.items():
+            mountinfo.write_text("22 1 0:20 / / rw - overlay overlay rw\n" + line + "\n", encoding="utf-8")
+            self.assertEqual(helper["mounted_volume"](mounted, mountinfo), expected, line)
+        mountinfo.write_text("22 1 0:20 / / rw - overlay overlay rw\n", encoding="utf-8")
+        self.assertFalse(helper["mounted_volume"](mounted, mountinfo))
+
+    def test_usb_disks_do_not_hold_back_the_hdd_maximum(self):
+        helper = runpy.run_path(str(Path(__file__).resolve().parents[1] / "host-smart-snapshot.py"))
+        self.add_disk("sda", 1, "drivetemp", "40000")
+        usb = self.sys / "devices" / "pci0000:00" / "usb2" / "2-1" / "host6" / "sdb"
+        usb.mkdir(parents=True)
+        (self.sys / "block" / "sdb").mkdir()
+        (self.sys / "block" / "sdb" / "device").symlink_to(usb)
+        write(self.sys / "block" / "sdb" / "queue" / "rotational", "1")
+        table = "194 Temperature_Celsius 0x0022 045 052 000 Old_age Always - 41\n"
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, table, "")):
+            data = helper["snapshot"](["/dev/sda", "/dev/sdb"], Path("/usr/sbin/smartctl"), self.sys, False)
+        self.assertEqual(data["hdd_count"], 1)
+        self.assertEqual([row.get("external", False) for row in data["readings"]], [False, True])
+        path = Path(self.temp.name) / "snapshot.json"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        parsed = read_smart_snapshot(path, 1, 1800).readings
+        self.assertEqual(parsed["hdd_max_temperature"].value, 41)
+        self.assertEqual(sum(key.endswith("_temperature") and key.startswith("hdd_") and key != "hdd_max_temperature"
+                             for key in parsed), 2)
+
+    def test_single_nvme_keeps_its_published_identity(self):
+        def nvme_key(controller: str) -> str:
+            root = Path(self.temp.name) / "nvme-sys"
+            shutil.rmtree(root, ignore_errors=True)
+            pci = root / "devices" / "pci0000:00" / "0000:00:1c.4" / "0000:02:00.0"
+            device = pci / "nvme" / controller
+            (device / "hwmon1").mkdir(parents=True)
+            (root / "block" / f"{controller}n1").mkdir(parents=True)
+            (root / "block" / f"{controller}n1" / "device").symlink_to(device)
+            write(root / "block" / f"{controller}n1" / "queue" / "rotational", "0")
+            (root / "class" / "hwmon").mkdir(parents=True)
+            (root / "class" / "hwmon" / "hwmon1").symlink_to(device / "hwmon1")
+            (device / "hwmon1" / "device").symlink_to(device)
+            write(device / "hwmon1" / "name", "nvme")
+            write(device / "hwmon1" / "temp1_input", "35000")
+            return next(iter(scan_disk_temperatures(root, include_hdd=False).readings))
+        # One controller keeps the key that 0.3.0b3 published.
+        self.assertEqual(nvme_key("nvme0"), nvme_key("nvme0"))
+        legacy = "nvme_" + hashlib.sha256(
+            str((Path(self.temp.name) / "nvme-sys" / "devices" / "pci0000:00" / "0000:00:1c.4" / "0000:02:00.0"
+                 / "nvme" / "nvme0").resolve()).encode()).hexdigest()[:10] + "_temperature"
+        self.assertEqual(nvme_key("nvme0"), legacy)
+
+    def test_two_nvme_drives_keep_their_keys_when_controller_numbers_swap(self):
+        def keys(first: str, second: str) -> set[str]:
+            root = Path(self.temp.name) / "nvme-pair"
+            shutil.rmtree(root, ignore_errors=True)
+            (root / "class" / "hwmon").mkdir(parents=True)
+            for index, (slot, controller) in enumerate((("0000:02:00.0", first), ("0000:03:00.0", second))):
+                device = root / "devices" / "pci0000:00" / slot / "nvme" / controller
+                (device / f"hwmon{index}").mkdir(parents=True)
+                (device / f"hwmon{index}" / "device").symlink_to(device)
+                write(device / f"hwmon{index}" / "name", "nvme")
+                write(device / f"hwmon{index}" / "temp1_input", f"{35 + index}000")
+                (root / "block" / f"{controller}n1").mkdir(parents=True)
+                (root / "block" / f"{controller}n1" / "device").symlink_to(device)
+                write(root / "block" / f"{controller}n1" / "queue" / "rotational", "0")
+                (root / "class" / "hwmon" / f"hwmon{index}").symlink_to(device / f"hwmon{index}")
+            readings = scan_disk_temperatures(root, include_hdd=False).readings
+            return {f"{key}={reading.value}" for key, reading in readings.items()}
+        self.assertEqual(keys("nvme0", "nvme1"), keys("nvme1", "nvme0"))
+
+    def test_arm_cpu_thermal_zones_are_read(self):
+        for chip in ("cpu_thermal", "soc_thermal", "bigcore0_thermal"):
+            with self.subTest(chip=chip), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                write(root / "class" / "hwmon" / "hwmon0" / "name", chip)
+                write(root / "class" / "hwmon" / "hwmon0" / "temp1_input", "48000")
+                (root / "block").mkdir()
+                self.assertEqual(HostCollector(self.proc, root).collect_slow()["cpu_temperature"].value, 48.0)
+
     def test_config_accepts_two_bay_and_custom_volume(self):
         helper = runpy.run_path(str(Path(__file__).resolve().parents[1] / "host-smart-snapshot.py"))
         targets = helper["validate_targets"](["/dev/sda", "/dev/sdb"], {"archive": "/volume2"})
@@ -209,10 +302,11 @@ class SensorTests(unittest.TestCase):
         self.add_disk("sda", 1, "drivetemp", "40000")
         self.add_disk("sdb", 0, "drivetemp", "41000")
         with patch("subprocess.run") as smart:
-            self.assertEqual(web.disk_inventory(self.sys), [
-                {"path": "/dev/sda", "type": "HDD"},
-                {"path": "/dev/sdb", "type": "SATA SSD"},
+            rows = web.disk_inventory(self.sys)
+            self.assertEqual([(row["path"], row["type"], row["transport"]) for row in rows], [
+                ("/dev/sda", "HDD", "sata"), ("/dev/sdb", "SATA SSD", "sata"),
             ])
+            self.assertEqual(len({row["id"] for row in rows}), 2)
         smart.assert_not_called()
         with patch.dict(web.os.environ, {"AVAILABLE_VOLUME_PATHS": "/volume2"}):
             self.assertEqual(web.volume_inventory(), [{"path": "/host/volume2", "label": "data2"}])

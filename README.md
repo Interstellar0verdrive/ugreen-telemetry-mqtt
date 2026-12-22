@@ -55,7 +55,7 @@ Not verified yet: an installation by another user, a fresh installation, a confi
 | CPU temperature, SSD/NVMe temperature, HDD temperature, maximum HDD temperature, time of the last HDD reading, volume usage, uptime | 15 minutes | Enabled |
 | Supported HDD SMART counters | 15 minutes, off until chosen in the wizard | Disabled; opt in per entity |
 
-Each reading group has its own interval in the wizard. SMART-based groups have a five-minute minimum. The number of readings depends on the selected disks, mounted volumes, and sensors exposed by the NAS. A missing SMART attribute does not appear as zero.
+Each reading group has its own interval in the wizard. SMART-based groups have a five-minute minimum. The reader reads all selected SATA disks in one pass, at the shorter of the HDD temperature and SMART counter intervals, so HDD readings may arrive more often than their own interval. The number of readings depends on the selected disks, mounted volumes, and sensors exposed by the NAS. A missing SMART attribute does not appear as zero.
 
 The wizard follows the browser's light or dark theme and adapts to phone screens. These screenshots show the real wizard running with example data.
 

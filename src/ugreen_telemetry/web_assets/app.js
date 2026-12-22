@@ -94,12 +94,24 @@ function makeChoice(value,title,detail,checked,wide=false){
 }
 function renderStorage(data,config){
   const diskBox=$('disks');diskBox.replaceChildren();
+  // After the conversion to IDs, an old name may belong to another disk: match by ID only.
+  const byId=Array.isArray(config.disk_ids);
+  const chosen=byId?config.disk_ids:config.disks;
   for(const disk of data.disks){
     const name=disk.path.split('/').pop();
-    const choice=makeChoice(disk.path,`${disk.type} ${name}`,`${disk.path} · ${disk.type==='HDD'?'SATA hard drive':'SATA solid-state drive'}`,config.disks.includes(disk.path));
+    const usb=disk.transport==='usb';
+    const kind=usb?'USB disk':disk.type;
+    const detail=usb?'USB disk · SMART depends on its adapter':disk.type==='HDD'?'SATA hard drive':'SATA solid-state drive';
+    // Older settings stored /dev names; the selection now follows the disk's position.
+    const choice=makeChoice(disk.id,`${kind} ${name}`,`${disk.path} · ${detail}`,chosen.includes(disk.id)||(!byId&&chosen.includes(disk.path)));
     diskBox.append(choice);
   }
-  if(!data.disks.length) diskBox.textContent='No SATA disks discovered. Check the /host/sys mount.';
+  // A disk selected earlier but not attached now stays selected until it is unchecked.
+  const known=new Set(data.disks.flatMap(disk=>byId?[disk.id]:[disk.id,disk.path]));
+  for(const value of chosen.filter(value=>!known.has(value))){
+    diskBox.append(makeChoice(value,'Disk not found','Selected earlier and not attached now. Uncheck it to stop waiting for it.',true));
+  }
+  if(!diskBox.children.length) diskBox.textContent='No SATA disks found. NVMe temperatures need no selection; if this NAS has SATA disks, check the /host/sys mount.';
   const count=()=>{$('disk-count').textContent=`${diskBox.querySelectorAll('input:checked').length} selected`;};
   diskBox.addEventListener('change',count);count();
   const volumeBox=$('volumes');volumeBox.replaceChildren();

@@ -109,11 +109,40 @@ def inspect(device: str, smartctl: Path, sys_root: Path, allow_wake: bool, devic
     return kind, reading
 
 
-def volume_stats(label: str, path: Path) -> dict | None:
+def mounted_volume(path: Path, mountinfo: Path = Path("/proc/self/mountinfo")) -> bool:
+    """Tell a mounted volume from a plain directory bound into the container.
+
+    Inside the reader, /host/volumeN is always a mount point because Docker binds it.
+    If the host path is only a directory on the system partition (pool not assembled,
+    encrypted volume locked, volume mounted after Docker), the bind's root is that
+    directory, such as /volume1, instead of the root of the volume's filesystem.
+    """
+    try:
+        lines = mountinfo.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return os.path.ismount(path)
+    entry = None
+    for line in lines:
+        fields = line.split()
+        if len(fields) >= 5 and fields[4] == str(path):
+            entry = fields
+    if entry is None:
+        return False
+    try:
+        filesystem = entry[entry.index("-") + 1]
+    except (ValueError, IndexError):
+        return False
+    root = entry[3].rstrip("/")
+    if filesystem in {"overlay", "tmpfs", "rootfs"}:
+        return False
+    return not (root and root.rsplit("/", 1)[-1] == path.name)
+
+
+def volume_stats(label: str, path: Path, mountinfo: Path = Path("/proc/self/mountinfo")) -> dict | None:
     try:
         # An unmounted volume path may still exist on the system filesystem.
         # Reject it rather than reporting the free space of the wrong device.
-        if not path.is_dir() or not os.path.ismount(path):
+        if not path.is_dir() or not mounted_volume(path, mountinfo):
             return None
         stats = os.statvfs(path)
     except OSError:
@@ -130,14 +159,27 @@ def volume_stats(label: str, path: Path) -> dict | None:
     }
 
 
+def is_usb(device: str, sys_root: Path) -> bool:
+    """USB bridges and sticks often report rotational=1 and may not pass SMART."""
+    try:
+        physical_path = (sys_root / "block" / Path(device).name / "device").resolve(strict=True)
+    except OSError:
+        return False
+    return any(part.startswith("usb") for part in physical_path.parts)
+
+
 def snapshot(devices: list[str], smartctl: Path, sys_root: Path, allow_wake: bool, volumes: dict[str, Path] | None = None, device_root: Path = Path("/dev"), device_type: str = "ata") -> dict:
     readings: list[dict] = []
     hdd_count = 0
     for device in devices:
         kind, reading = inspect(device, smartctl, sys_root, allow_wake, device_root, device_type)
-        if kind == "hdd":
+        external = is_usb(device, sys_root)
+        # Only internal HDDs count towards complete coverage and the maximum temperature.
+        if kind == "hdd" and not external:
             hdd_count += 1
         if reading is not None:
+            if external:
+                reading["external"] = True
             readings.append(reading)
     volumes = volumes or {}
     volume_readings = [row for label, path in volumes.items() if (row := volume_stats(label, path)) is not None]

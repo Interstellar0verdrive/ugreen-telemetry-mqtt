@@ -16,7 +16,7 @@ This is an experimental guide. It has been followed on one DXP4800 Pro; other mo
 
 The Compose file follows the `beta` image tag, which every release moves, so UGOS can show when a newer image is available. To build the image yourself instead, copy this repository to the project folder and use [`compose.ugos.yaml`](../compose.ugos.yaml); UGOS then has no remote image to watch for updates.
 
-Both Compose files mount only `/volume1` for volume-space readings. For another data volume, add a matching read-only mount to the `reader` service, such as `/volume2:/host/volume2:ro`, and list every mounted volume on the `setup` service with `AVAILABLE_VOLUME_PATHS: /volume1,/volume2`. The wizard labels `/volume1` as `data`, `/volume2` as `data2`, and so on.
+Both Compose files mount only `/volume1` for volume-space readings. For another data volume, add a matching read-only mount to the `reader` service, such as `/volume2:/host/volume2:ro`, and list every mounted volume on the `setup` service with `AVAILABLE_VOLUME_PATHS: /volume1,/volume2`. The wizard labels `/volume1` as `data`, `/volume2` as `data2`, and so on. A volume that is not mounted when the reader starts, for example a locked encrypted volume, reports nothing rather than the space of the system partition; restart the `reader` container after mounting it.
 
 The setup page listens on port 8765. Change the published port in the Compose file if it is already taken.
 
@@ -30,21 +30,21 @@ The setup page listens on port 8765. Change the published port in the Compose fi
      <img src="images/wizard-token-dark.webp#gh-dark-mode-only" width="100%" alt="The Unlock setup screen with an empty token field, dark theme">
    </p>
 
-3. Enter a display name and a **stable NAS ID**. Home Assistant identifies the device and its entities by this ID, so keep it unchanged later. Then enter the broker address, port, protocol and the dedicated MQTT login. The password is hidden by default and stays on the NAS.
+3. Enter a display name and a **stable NAS ID**. Home Assistant identifies the device and its entities by this ID, so keep it unchanged later. Then enter the broker address, port, protocol and the dedicated MQTT login. The password is hidden by default and stays on the NAS. Use the broker's IP address: a `.local` name may not resolve inside the container. If the broker cannot be reached, the `setup` log says so.
 
    <p align="center">
      <img src="images/wizard-nas-light.webp#gh-light-mode-only" width="100%" alt="The NAS and MQTT screen with example values and a hidden password, light theme">
      <img src="images/wizard-nas-dark.webp#gh-dark-mode-only" width="100%" alt="The NAS and MQTT screen with example values and a hidden password, dark theme">
    </p>
 
-4. Select the disks and volumes. The wizard lists SATA disks with their HDD/SSD type without reading SMART during discovery. Compare them with UGOS Storage before saving.
+4. Select the disks and volumes. The wizard lists SATA disks with their HDD/SSD type without reading SMART during discovery, and marks USB disks, whose SMART readings depend on the adapter. Compare them with UGOS Storage before saving. The selection follows each disk's position on the bus, so it survives Linux renaming `sda` and `sdb` after a reboot. A selected disk that is missing is skipped, listed in the wizard as **Disk not found**, and counted in the `setup` log when the publisher starts; the other readings continue. NVMe drives need no selection: their temperatures come from the kernel without SMART commands.
 
    <p align="center">
      <img src="images/wizard-storage-light.webp#gh-light-mode-only" width="100%" alt="The Disks and volumes screen with four HDDs and one volume selected, light theme">
      <img src="images/wizard-storage-dark.webp#gh-dark-mode-only" width="100%" alt="The Disks and volumes screen with four HDDs and one volume selected, dark theme">
    </p>
 
-5. Choose the readings to publish and an interval for each group. SMART-based groups have a five-minute minimum, and volume-space checks are scheduled separately, so a short volume interval does not increase SMART polling.
+5. Choose the readings to publish and an interval for each group. SMART-based groups have a five-minute minimum, and volume-space checks are scheduled separately, so a short volume interval does not increase SMART polling. The reader reads all selected SATA disks in one pass: HDD temperatures and SMART counters set its interval, and the SSD and NVMe interval shortens it only when a SATA SSD is selected.
 
    <p align="center">
      <img src="images/wizard-readings-light.webp#gh-light-mode-only" width="100%" alt="The Readings to publish screen with reading groups and their intervals, light theme">

@@ -18,6 +18,8 @@ from pathlib import Path
 from importlib.metadata import PackageNotFoundError, version
 from urllib.parse import urlsplit
 
+from .disks import disk_id, is_usb, physical_device
+
 
 LOG = logging.getLogger(__name__)
 DATA = Path(os.environ.get("TELEMETRY_DATA_DIR", "/data"))
@@ -29,8 +31,9 @@ PASSWORD = SECRETS / "mqtt_password"
 TOKEN = SECRETS / "admin_token"
 CONFIG_CHANGED = threading.Event()
 DISK = re.compile(r"/dev/sd[a-z]+\Z")
+DISK_ID = re.compile(r"[0-9a-f]{10}\Z")
 ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}\Z")
-HOST = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,252}\Z")
+HOST = re.compile(r"(?=.{1,253}\Z)(?:[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?\.)*[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?\.?\Z|(?=[0-9A-Fa-f:.]*:)[0-9A-Fa-f:.]{2,45}\Z")
 SENSOR_GROUPS = {"cpu", "memory", "cpu_temperature", "hdd", "nvme", "uptime", "volume", "diagnostics"}
 DEFAULT_GROUPS = sorted(SENSOR_GROUPS - {"diagnostics"})
 DEFAULT_INTERVALS = {"cpu": 1, "memory": 1, "cpu_temperature": 15, "hdd": 15,
@@ -47,16 +50,58 @@ except PackageNotFoundError:
 
 def disk_inventory(sys_root: Path = Path("/host/sys")) -> list[dict[str, str]]:
     rows: list[dict[str, str]] = []
-    for entry in sorted((sys_root / "block").glob("sd*")):
+    for entry in sorted((sys_root / "block").glob("sd*"), key=lambda item: (len(item.name), item.name)):
         if not DISK.fullmatch("/dev/" + entry.name):
             continue
         try:
             rotational = (entry / "queue" / "rotational").read_text(encoding="ascii").strip()
-        except OSError:
+            device = physical_device(entry.name, sys_root)
+            identifier = disk_id(device, sys_root)
+        except (OSError, ValueError):
             continue
         if rotational in {"0", "1"}:
-            rows.append({"path": "/dev/" + entry.name, "type": "HDD" if rotational == "1" else "SATA SSD"})
+            rows.append({"id": identifier, "path": "/dev/" + entry.name,
+                         "type": "HDD" if rotational == "1" else "SATA SSD",
+                         "transport": "usb" if is_usb(device) else "sata"})
     return rows
+
+
+def chosen_disks(config: dict[str, object]) -> list[str]:
+    """Return the selection: disk IDs, or /dev/sdX names in settings saved by 0.3.0b3 and earlier.
+
+    "disks" keeps the names as of the last save, so going back to 0.3.0b3 still
+    finds the disks; this version reads "disk_ids".
+    """
+    return list(config.get("disk_ids", config.get("disks", [])))
+
+
+def selected_disks(config: dict[str, object], inventory: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Return the inventory rows chosen in the configuration."""
+    chosen = set(chosen_disks(config))
+    if "disk_ids" in config:
+        # After the conversion, a name that matched no disk must not select whichever
+        # disk receives that name later.
+        return [row for row in inventory if row["id"] in chosen]
+    return [row for row in inventory if row["id"] in chosen or row["path"] in chosen]
+
+
+def missing_disks(config: dict[str, object], inventory: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Return the selected disks that are not attached now, with what is known about them."""
+    present = {row["id"] for row in inventory}
+    if "disk_ids" not in config:
+        present |= {row["path"] for row in inventory}
+    details = config.get("disk_details", {})
+    return [
+        {"id": item, **details.get(item, {"type": "HDD", "transport": "sata"})}
+        for item in chosen_disks(config) if item not in present
+    ]
+
+
+def saved_config() -> dict[str, object] | None:
+    try:
+        return json.loads(CONFIG.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
 
 
 def volume_inventory() -> list[dict[str, str]]:
@@ -103,11 +148,24 @@ def validate_config(raw: object) -> tuple[dict[str, object], str | None]:
     if type(tls) is not bool:
         raise ValueError("Invalid TLS setting")
     disks = raw.get("disks", [])
-    available_disks = {row["path"] for row in disk_inventory()}
+    inventory = disk_inventory()
+    by_reference = {row["id"]: row["id"] for row in inventory} | {row["path"]: row["id"] for row in inventory}
+    details = {row["id"]: {"type": row["type"], "transport": row["transport"]} for row in inventory}
+    # A selected disk that is not attached right now may stay selected; the wizard shows it as not found.
+    previous = saved_config() or {}
+    for row in missing_disks(previous, inventory):
+        # Kept as it was saved: a missing disk's old name may now belong to another disk.
+        by_reference[row["id"]] = row["id"]
+        details.setdefault(row["id"], {"type": row["type"], "transport": row["transport"]})
     if not isinstance(disks, list) or len(disks) > 24 or any(
-        not isinstance(item, str) or item not in available_disks for item in disks
+        not isinstance(item, str) or item not in by_reference for item in disks
     ) or len(disks) != len(set(disks)):
         raise ValueError("Choose disks from the discovered list")
+    disks = [by_reference[item] for item in disks]
+    if len(disks) != len(set(disks)):
+        raise ValueError("Choose disks from the discovered list")
+    disk_details = {item: details[item] for item in disks}
+    paths = {row["id"]: row["path"] for row in inventory}
     volumes = raw.get("volumes", [])
     available_volumes = {row["path"] for row in volume_inventory()}
     if not isinstance(volumes, list) or len(volumes) > 8 or any(
@@ -126,8 +184,9 @@ def validate_config(raw: object) -> tuple[dict[str, object], str | None]:
     config = {
         "nas_id": nas_id, "nas_name": nas_name.strip(), "mqtt_host": broker,
         "mqtt_port": port, "mqtt_user": username, "mqtt_protocol": protocol, "mqtt_tls": tls,
-        "disks": disks, "volumes": volumes, "sensor_groups": sorted(set(groups)),
-        "intervals": intervals,
+        "disks": [paths[item] for item in disks if item in paths], "disk_ids": disks,
+        "disk_details": disk_details, "volumes": volumes,
+        "sensor_groups": sorted(set(groups)), "intervals": intervals,
     }
     return config, password
 
@@ -142,24 +201,52 @@ def _atomic_text(path: Path, content: str, mode: int = 0o600) -> None:
     os.replace(temp, path)
 
 
+def reader_disks(config: dict[str, object], inventory: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Return the selected disks that an enabled reading group needs."""
+    return [row for row in selected_disks(config, inventory) if reader_wants(config, row)]
+
+
+def reader_wants(config: dict[str, object], row: dict[str, str]) -> bool:
+    groups = set(config["sensor_groups"])
+    return ((row["type"] == "HDD" and ("hdd" in groups or "diagnostics" in groups))
+            or (row["type"] == "SATA SSD" and "nvme" in groups))
+
+
+def disk_interval_seconds(config: dict[str, object], disks: list[dict[str, str]]) -> int:
+    """Return how often the reader samples the selected SATA disks.
+
+    The reader reads all selected disks in one pass. HDD temperatures and SMART
+    counters set the interval; the SSD and NVMe group shortens it only when a
+    SATA SSD is actually selected, because NVMe temperatures come from hwmon.
+    """
+    groups = set(config["sensor_groups"])
+    intervals = config.get("intervals", DEFAULT_INTERVALS)
+    deciding = groups & {"hdd", "diagnostics"}
+    if "nvme" in groups and any(row["type"] == "SATA SSD" for row in disks):
+        deciding.add("nvme")
+    return min((intervals[group] * 60 for group in deciding), default=900)
+
+
 def targets_for_config(config: dict[str, object]) -> dict[str, object]:
     groups = set(config["sensor_groups"])
-    disk_types = {row["path"]: row["type"] for row in disk_inventory()}
+    inventory = disk_inventory()
+    disks = reader_disks(config, inventory)
     available_volumes = {row["path"] for row in volume_inventory()}
     return {
-        "devices": [
-            path for path in config["disks"]
-            if path in disk_types and (
-                (disk_types[path] == "HDD" and ("hdd" in groups or "diagnostics" in groups))
-                or (disk_types[path] == "SATA SSD" and "nvme" in groups)
-            )
-        ],
+        "devices": [row["path"] for row in disks],
+        # The reader checks each name against its ID before every sample, in case Linux
+        # gave a selected disk's name to another disk since this file was written.
+        "device_ids": {row["path"]: row["id"] for row in disks},
+        # Selected disks that are not attached now: the reader reads them once they appear.
+        "missing_ids": [row["id"] for row in missing_disks(config, inventory)
+                        if DISK_ID.fullmatch(row["id"]) and reader_wants(config, row)],
         "volumes": {
             volume_label(path): path
             for path in config["volumes"] if "volume" in groups and path in available_volumes
         },
-        "interval_seconds": min((config.get("intervals", DEFAULT_INTERVALS)[group] * 60
-                                 for group in groups & DISK_GROUPS), default=900),
+        # Missing disks count too, so a SATA SSD that comes back is read at its own interval.
+        "interval_seconds": disk_interval_seconds(
+            config, disks + [row for row in missing_disks(config, inventory) if reader_wants(config, row)]),
         "volume_interval_seconds": (config.get("intervals", DEFAULT_INTERVALS)["volume"] * 60
                                     if "volume" in groups and config["volumes"] else 900),
     }
@@ -167,9 +254,6 @@ def targets_for_config(config: dict[str, object]) -> dict[str, object]:
 
 def save_config(raw: object) -> dict[str, object]:
     config, password = validate_config(raw)
-    available_disks = {row["path"] for row in disk_inventory()}
-    if any(path not in available_disks for path in config["disks"]):
-        raise ValueError("Selected disk disappeared; refresh the disk list")
     targets = targets_for_config(config)
     if password is not None:
         _atomic_text(PASSWORD, password + "\n")
@@ -185,8 +269,33 @@ def restore_runtime_targets() -> None:
         saved_config = json.loads(CONFIG.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return
+    saved_config = upgrade_disk_selection(saved_config)
     targets = targets_for_config(saved_config)
     _atomic_text(TARGETS, json.dumps(targets, separators=(",", ":")) + "\n", 0o644)
+
+
+def upgrade_disk_selection(config: dict[str, object]) -> dict[str, object]:
+    """Store disks chosen by 0.3.0b3 and earlier (/dev/sdX names) by ID, once.
+
+    The name is resolved as Linux assigns it at this start, which is what those
+    versions read too. A name that matches no disk now is kept and stays missing.
+    """
+    if "disk_ids" in config:
+        return config
+    disks = config.get("disks", [])
+    inventory = {row["path"]: row for row in disk_inventory()}
+    upgraded, details = [], dict(config.get("disk_details", {}))
+    for item in disks:
+        row = inventory.get(item)
+        if row is None or row["id"] in upgraded:
+            upgraded.append(item)
+            continue
+        upgraded.append(row["id"])
+        details[row["id"]] = {"type": row["type"], "transport": row["transport"]}
+    config = {**config, "disk_ids": upgraded, "disk_details": details}
+    _atomic_text(CONFIG, json.dumps(config, separators=(",", ":")) + "\n")
+    LOG.info("Disk selection now follows each disk's position")
+    return config
 
 
 class PublisherSupervisor:
@@ -195,25 +304,37 @@ class PublisherSupervisor:
         self.lock = threading.Lock()
         self.stop = threading.Event()
 
+    RETRY_SECONDS = 30
+
     def run(self) -> None:
-        first_check = True
+        retry_at = 0.0
+        last_error: str | None = None
         while not self.stop.is_set():
             try:
                 restart = CONFIG_CHANGED.is_set()
                 if restart:
                     CONFIG_CHANGED.clear()
-                if first_check:
-                    first_check = False
-                    restart = CONFIG.exists() or restart
-                if self.process is not None and self.process.poll() is not None:
+                    retry_at = 0.0
+                if self.process is not None and (code := self.process.poll()) is not None:
+                    # Wait a little before starting it again, so a publisher that exits at
+                    # once does not restart every few seconds.
+                    LOG.warning("MQTT publisher exited with code %s", code)
+                    self.process = None
+                    retry_at = time.monotonic() + 10
+                # A saved configuration with no running publisher means the first start or
+                # a failed restart: try again, without hammering a broken configuration.
+                if self.process is None and time.monotonic() >= retry_at and CONFIG.exists():
                     restart = True
                 if restart:
                     with self.lock:
                         self._restart()
-            except FileNotFoundError:
-                pass
-            except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
-                LOG.warning("Publisher configuration unavailable: %s", exc)
+                    last_error = None
+            except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
+                retry_at = time.monotonic() + self.RETRY_SECONDS
+                message = f"{type(exc).__name__}: {exc}"
+                if message != last_error:
+                    LOG.warning("Publisher could not start: %s", message)
+                    last_error = message
             self.stop.wait(3)
         with self.lock:
             self._terminate()
@@ -232,7 +353,17 @@ class PublisherSupervisor:
         self._terminate()
         config = json.loads(CONFIG.read_text(encoding="utf-8"))
         env = os.environ.copy()
-        hdd_count = sum(row["path"] in config["disks"] and row["type"] == "HDD" for row in disk_inventory())
+        inventory = disk_inventory()
+        absent = missing_disks(config, inventory)
+        if absent:
+            LOG.warning("Selected disks not found: %d of %d", len(absent), len(chosen_disks(config)))
+        disks = reader_disks(config, inventory)
+        # USB disks are read when they answer, but they do not hold back the maximum HDD
+        # temperature. A missing internal HDD still counts, so the maximum stays
+        # unavailable instead of quietly covering fewer disks.
+        internal_hdds = [row for row in disks + (absent if set(config["sensor_groups"]) & {"hdd", "diagnostics"} else [])
+                         if row["type"] == "HDD" and row["transport"] != "usb"]
+        hdd_count = len(internal_hdds)
         env.update({
             "NAS_ID": config["nas_id"], "NAS_NAME": config["nas_name"],
             "MQTT_HOST": config["mqtt_host"], "MQTT_PORT": str(config["mqtt_port"]),
@@ -246,8 +377,7 @@ class PublisherSupervisor:
                                               for group in set(config["sensor_groups"]) & {"cpu", "memory"}), default=60)),
             "SLOW_INTERVAL_SECONDS": str(min((config.get("intervals", DEFAULT_INTERVALS)[group] * 60
                                               for group in set(config["sensor_groups"]) & SLOW_GROUPS), default=900)),
-            "HDD_INTERVAL_SECONDS": str(min((config.get("intervals", DEFAULT_INTERVALS)[group] * 60
-                                             for group in set(config["sensor_groups"]) & DISK_GROUPS), default=900)),
+            "HDD_INTERVAL_SECONDS": str(disk_interval_seconds(config, disks)),
             "VOLUME_INTERVAL_SECONDS": str(config.get("intervals", DEFAULT_INTERVALS)["volume"] * 60),
             "GROUP_INTERVALS_JSON": json.dumps(config.get("intervals", DEFAULT_INTERVALS), separators=(",", ":")),
         })
@@ -257,6 +387,7 @@ class PublisherSupervisor:
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "UGREEN-Telemetry-Setup"
+    timeout = 30  # An idle or slow client must not hold a thread for ever.
 
     def log_message(self, _format: str, *_args: object) -> None:
         pass  # URLs and credentials never enter access logs.
@@ -284,7 +415,8 @@ class Handler(BaseHTTPRequestHandler):
             expected = TOKEN.read_text(encoding="ascii").strip()
         except OSError:
             return False
-        return hmac.compare_digest(supplied, expected)
+        # Compare bytes: compare_digest rejects non-ASCII str with a TypeError.
+        return hmac.compare_digest(supplied.encode("utf-8", "surrogateescape"), expected.encode("ascii"))
 
     def do_GET(self) -> None:
         path = urlsplit(self.path).path
@@ -345,10 +477,33 @@ class Handler(BaseHTTPRequestHandler):
 
 class SetupServer(ThreadingHTTPServer):
     daemon_threads = True
+    MAX_CONNECTIONS = 32  # Well below the container's process limit.
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        super().__init__(*args, **kwargs)
+        self.slots = threading.BoundedSemaphore(self.MAX_CONNECTIONS)
+
+    def process_request(self, request: object, client_address: object) -> None:
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.slots.release()  # The thread never started, so it cannot release its slot.
+            raise
+
+    def verify_request(self, request: object, client_address: object) -> bool:
+        # Refuse extra connections instead of starting a thread for each one.
+        return self.slots.acquire(blocking=False)
+
+    def process_request_thread(self, request: object, client_address: object) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
 
     def handle_error(self, request: object, client_address: object) -> None:
-        # A browser that closes the page or cancels a download mid-response is normal.
-        if isinstance(sys.exc_info()[1], ConnectionError):
+        # A browser that closes the page or cancels a download mid-response is normal,
+        # and so is a client that stays silent until the handler's timeout.
+        if isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):
             return
         super().handle_error(request, client_address)
 

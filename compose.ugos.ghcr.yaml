@@ -46,7 +46,23 @@ services:
         max-size: "1m"
         max-file: "2"
     device_cgroup_rules:
+      # SCSI disk majors: sda-sdp use 8, later disks 65-71 and 128-135.
       - "b 8:* r"
+      - "b 65:* r"
+      - "b 66:* r"
+      - "b 67:* r"
+      - "b 68:* r"
+      - "b 69:* r"
+      - "b 70:* r"
+      - "b 71:* r"
+      - "b 128:* r"
+      - "b 129:* r"
+      - "b 130:* r"
+      - "b 131:* r"
+      - "b 132:* r"
+      - "b 133:* r"
+      - "b 134:* r"
+      - "b 135:* r"
     environment:
       TARGETS_FILE: /snapshots/targets.json
     volumes:
