@@ -21,6 +21,19 @@ I built this primarily for my own NAS and am sharing it in case it helps someone
 
 Other NAS monitoring projects already exist and may be a better fit for many people. For my setup, I wanted a smaller path that keeps the NAS administrator account on the NAS. Home Assistant only connects to the MQTT broker and never receives NAS administrator credentials. This separation was the reason for writing the project, not a criticism of other approaches.
 
+### Compared with the UGreen NAS integration
+
+The best-known alternative is the community integration [UGreen NAS Monitoring](https://github.com/Tom-Bom-badil/home-assistant_ugreen-nas), installed from HACS. It is not an official UGREEN integration either, but it has many more users and is actively maintained. It installs nothing on the NAS: Home Assistant logs in to the UGOS API, the one the UGOS web interface and apps use, with a NAS user account. Its installation guide recommends a dedicated administrator account with two-factor authentication turned off.
+
+| | UGreen NAS integration | This project |
+| :--- | :--- | :--- |
+| Runs in | Home Assistant, from HACS | A Docker project on the NAS, plus an MQTT broker |
+| Home Assistant holds | A NAS administrator login | Only an MQTT login |
+| Coverage | Wide: system, storage, network, fans, controls, a ready-made dashboard | Narrow: CPU, memory, uptime, CPU and disk temperatures, SMART counters, volume space |
+| Maturity | Many installations | A beta tested on one NAS |
+
+Choose the integration if you want the widest coverage and controls, and you are comfortable with Home Assistant keeping a NAS administrator login. In that setup, anyone who takes over Home Assistant can also administer the NAS. Choose this project if you want the NAS login to stay on the NAS, or you already use MQTT and only need these readings. Many integrations ask for a username and password, and that is a reasonable choice for many homes. I wanted a different trade-off for mine.
+
 ## How it works
 
 One UGOS Docker project runs two containers from the same image:
